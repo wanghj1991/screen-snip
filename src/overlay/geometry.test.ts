@@ -8,6 +8,7 @@ import {
   hitHandle,
   hitWindow,
   insideRect,
+  intersectRect,
   moveRect,
   normalizeRect,
   resizeRect,
@@ -88,21 +89,45 @@ describe("moveRect / clampRect", () => {
 });
 
 describe("hitWindow", () => {
+  // 顺序即 Z 序：第一个是顶层窗口
   const windows: Rect[] = [
     { x: 0, y: 0, w: 1000, h: 800 },
     { x: 100, y: 100, w: 400, h: 300 },
     { x: 150, y: 150, w: 100, h: 80 },
   ];
-  it("命中最小包含窗口", () => {
-    expect(hitWindow(windows, { x: 180, y: 180 })).toEqual(windows[2]);
+  it("命中顶层窗口而非最小窗口", () => {
+    expect(hitWindow(windows, { x: 180, y: 180 })).toEqual(windows[0]);
+    expect(hitWindow(windows.slice(1), { x: 180, y: 180 })).toEqual(windows[1]);
+    expect(hitWindow(windows.slice(2), { x: 180, y: 180 })).toEqual(windows[2]);
   });
   it("落在窗口外返回 null", () => {
-    expect(hitWindow(windows, { x: 999, y: 799 })).toEqual(windows[0]);
+    expect(hitWindow(windows, { x: 1200, y: 900 })).toBeNull();
     expect(hitWindow([], { x: 1, y: 1 })).toBeNull();
   });
   it("边界点算包含", () => {
     expect(insideRect(windows[2], { x: 150, y: 150 })).toBe(true);
     expect(insideRect(windows[2], { x: 250, y: 230 })).toBe(true);
+  });
+});
+
+describe("intersectRect", () => {
+  it("裁剪屏幕外部分", () => {
+    expect(intersectRect({ x: -50, y: 20, w: 100, h: 80 }, bounds)).toEqual({
+      x: 0,
+      y: 20,
+      w: 50,
+      h: 80,
+    });
+    expect(intersectRect({ x: 950, y: 760, w: 200, h: 100 }, bounds)).toEqual({
+      x: 950,
+      y: 760,
+      w: 50,
+      h: 40,
+    });
+  });
+  it("完全不相交返回 null", () => {
+    expect(intersectRect({ x: 1100, y: 0, w: 100, h: 100 }, bounds)).toBeNull();
+    expect(intersectRect({ x: 0, y: 990, w: 100, h: 100 }, bounds)).toBeNull();
   });
 });
 

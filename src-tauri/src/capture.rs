@@ -162,25 +162,100 @@ fn capture_one(info: MonitorInfo, dir: &std::path::Path) -> Result<MonitorCaptur
     })
 }
 
-/// 枚举可见窗口矩形（物理像素），过滤最小化与零尺寸窗口。
+/// 枚举可见窗口矩形，按 Z 序从顶层到最底层排列（前端取首个命中即最顶层窗口）。
+/// 坐标取 DWM 扩展外框（可见边框），xcap 的 `Window::x/y` 是客户区，会把标题栏排除在外导致高亮错位。
 fn enumerate_windows() -> Vec<WindowRect> {
-    let Ok(all) = xcap::Window::all() else {
-        tracing::warn!("窗口枚举失败，窗口智能识别不可用");
-        return Vec::new();
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
-    let mut rects = Vec::new();
-    for win in all {
-        let minimized = win.is_minimized().unwrap_or(true);
-        if minimized {
-            continue;
-        }
-        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (win.x(), win.y(), win.width(), win.height()) else {
-            continue;
-        };
-        if w == 0 || h == 0 {
-            continue;
-        }
-        rects.push(WindowRect { x, y, w, h });
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+
+    struct Acc {
+        own_pid: u32,
+        rects: Vec<WindowRect>,
     }
-    rects
+
+    extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let acc = unsafe { &mut *(lparam.0 as *mut Acc) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            // 排除自身窗口（覆盖窗/设置窗）
+            if pid == acc.own_pid {
+                return BOOL(1);
+            }
+            let mut name = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut name);
+            if len > 0 {
+                let class = String::from_utf16_lossy(&name[..len as usize]);
+                // Progman/WorkerW 是整屏桌面宿主，不是用户可见窗口
+                if class == "Progman" || class == "WorkerW" {
+                    return BOOL(1);
+                }
+                // 无标题工具窗（输入法、托盘辅助窗等）不作为吸附目标
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if ex_style & WS_EX_TOOLWINDOW.0 != 0
+                    && class != "Shell_TrayWnd"
+                    && GetWindowTextLengthW(hwnd) == 0
+                {
+                    return BOOL(1);
+                }
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut rect = RECT::default();
+            let got = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                || GetWindowRect(hwnd, &mut rect).is_ok();
+            if !got {
+                return BOOL(1);
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w <= 0 || h <= 0 {
+                return BOOL(1);
+            }
+            acc.rects.push(WindowRect {
+                x: rect.left,
+                y: rect.top,
+                w: w as u32,
+                h: h as u32,
+            });
+            BOOL(1)
+        }
+    }
+
+    let mut acc = Acc {
+        own_pid: std::process::id(),
+        rects: Vec::new(),
+    };
+    // EnumWindows 按 Z 序回调，结果天然保持顶层在前
+    if let Err(e) = unsafe { EnumWindows(Some(collect), LPARAM(&mut acc as *mut Acc as isize)) } {
+        tracing::warn!("窗口枚举失败: {e}");
+        return Vec::new();
+    }
+    acc.rects
 }

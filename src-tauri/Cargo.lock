@@ -4414,6 +4414,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows 0.61.3",
  "xcap",
 ]
 

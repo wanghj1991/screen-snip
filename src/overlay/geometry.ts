@@ -98,20 +98,22 @@ export function moveRect(r: Rect, dx: number, dy: number, bounds: Rect): Rect {
   return clampRect({ ...r, x: r.x + dx, y: r.y + dy }, bounds);
 }
 
-/** 窗口智能识别：包含该点的最小面积窗口。 */
+/** 窗口智能识别：windows 按 Z 序顶层在前，取首个包含该点的窗口。 */
 export function hitWindow(windows: Rect[], p: Pt): Rect | null {
-  let best: Rect | null = null;
-  let bestArea = Infinity;
   for (const w of windows) {
-    if (insideRect(w, p)) {
-      const area = w.w * w.h;
-      if (area < bestArea) {
-        best = w;
-        bestArea = area;
-      }
-    }
+    if (insideRect(w, p)) return w;
   }
-  return best;
+  return null;
+}
+
+/** 与视口求交；交集过小视为不可用。 */
+export function intersectRect(r: Rect, bounds: Rect): Rect | null {
+  const x = Math.max(r.x, bounds.x);
+  const y = Math.max(r.y, bounds.y);
+  const right = Math.min(r.x + r.w, bounds.x + bounds.w);
+  const bottom = Math.min(r.y + r.h, bounds.y + bounds.h);
+  if (right - x <= MIN_SIZE || bottom - y <= MIN_SIZE) return null;
+  return { x, y, w: right - x, h: bottom - y };
 }
 
 export interface ToolbarLayout {

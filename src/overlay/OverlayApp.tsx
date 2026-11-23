@@ -26,6 +26,7 @@ import {
   normalizeRect,
   resizeRect,
   moveRect,
+  intersectRect,
   MIN_SIZE,
 } from "./geometry";
 import { composeExport } from "./annotations";
@@ -123,6 +124,11 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
         x: r.x - cap.x,
         y: r.y - cap.y,
       }));
+      const boundsRect: Rect = { x: 0, y: 0, w: cap.width, h: cap.height };
+      // 只保留与本屏相交的窗口，并裁掉屏幕外部分；顺序即 Z 序（顶层在前）
+      const monitorWindows = local
+        .map((r) => intersectRect(r, boundsRect))
+        .filter((r): r is Rect => r !== null);
       const img = new Image();
       // 必须走 CORS 请求，否则 asset 图会污染画布，getImageData/toDataURL 全部抛 SecurityError
       img.crossOrigin = "anonymous";
@@ -139,7 +145,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       canvas.height = cap.height;
       canvas.style.width = `${cap.width / cap.scaleFactor}px`;
       canvas.style.height = `${cap.height / cap.scaleFactor}px`;
-      useOverlay.getState().init(cap, local);
+      useOverlay.getState().init(cap, monitorWindows);
       renderFrame();
       void frontendLog(`overlay ${monitorId} first frame rendered`);
       await overlayReady(monitorId);
