@@ -227,5 +227,6 @@ screen-snip/
 | 7 | `tauri` crate 必须显式启用 `protocol-asset` feature | 与 `tauri.conf.json` 的 `assetProtocol` 配置联动，缺省时构建脚本直接报错 |
 | 8 | Vite 8 的 `build.minify` 使用 `"oxc"` | Vite 8 不再内置 esbuild，`"esbuild"` 会在 renderChunk 阶段报 `Cannot find package 'esbuild'` |
 | 9 | 设置窗口 `hotkey-failed` 事件由 `set_config` 回滚后广播 | 改键失败时回滚为旧热键并让设置页显示错误横幅，避免静默失败 |
+| 10 | 截图 `<img>` 必须设置 `crossOrigin = "anonymous"` 再指向 `convertFileSrc` | asset 协议图跨域会污染画布，放大镜 `getImageData` 与导出 `toDataURL` 抛 SecurityError；异常发生在 React 渲染期，会卸载整棵树导致覆盖窗纯黑（整屏黑屏故障的根因）。`pixelColor` 另加兜底，读像素失败时降级为黑色采样 |
 
 验收注意：Windows 锁屏（LockApp 前台）状态下，覆盖窗虽然已显示但被锁屏挡住，桌面截图类验收必须在解锁会话中进行。

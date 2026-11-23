@@ -98,6 +98,12 @@ export function pixelColor(base: HTMLCanvasElement, p: Pt): [number, number, num
   const ctx = base.getContext("2d")!;
   const x = Math.min(Math.max(Math.floor(p.x), 0), base.width - 1);
   const y = Math.min(Math.max(Math.floor(p.y), 0), base.height - 1);
-  const d = ctx.getImageData(x, y, 1, 1).data;
-  return [d[0], d[1], d[2]];
+  try {
+    const d = ctx.getImageData(x, y, 1, 1).data;
+    return [d[0], d[1], d[2]];
+  } catch (e) {
+    // 画布被跨域污染时读取会抛错，这里在读像素处兜底，避免渲染期异常连累整棵 UI
+    console.warn("pixelColor 读取失败", e);
+    return [0, 0, 0];
+  }
 }

@@ -107,6 +107,8 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
           y: r.y - cap.y,
         }));
         const img = new Image();
+        // 必须走 CORS 请求，否则 asset 图会污染画布，getImageData/toDataURL 全部抛 SecurityError
+        img.crossOrigin = "anonymous";
         img.src = convertFileSrc(cap.imagePath);
         await img.decode();
         if (cancelled) return;
