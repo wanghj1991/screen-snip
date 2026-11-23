@@ -120,7 +120,7 @@ pub fn capture_all() -> Result<Session, String> {
     }
 
     let started = Instant::now();
-    let windows = enumerate_windows();
+    let windows = enumerate_windows(&captures);
     tracing::info!("窗口枚举 {}ms", started.elapsed().as_millis());
     Ok(Session {
         dir,
@@ -164,19 +164,23 @@ fn capture_one(info: MonitorInfo, dir: &std::path::Path) -> Result<MonitorCaptur
 
 /// 枚举可见窗口矩形，按 Z 序从顶层到最底层排列（前端取首个命中即最顶层窗口）。
 /// 坐标取 DWM 扩展外框（可见边框），xcap 的 `Window::x/y` 是客户区，会把标题栏排除在外导致高亮错位。
-fn enumerate_windows() -> Vec<WindowRect> {
+/// 包含无标题工具窗（应用内弹窗/下拉面板多为 WS_EX_TOOLWINDOW 且无标题），
+/// 但排除输入透明的遮罩/阴影以及整屏叠层（如 NVIDIA Overlay），它们不可交互。
+fn enumerate_windows(monitors: &[MonitorCapture]) -> Vec<WindowRect> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows::core::BOOL;
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
+    use windows::core::BOOL;
 
-    struct Acc {
+    struct Acc<'a> {
         own_pid: u32,
+        monitors: &'a [MonitorCapture],
         rects: Vec<WindowRect>,
     }
 
@@ -194,20 +198,21 @@ fn enumerate_windows() -> Vec<WindowRect> {
             }
             let mut name = [0u16; 64];
             let len = GetClassNameW(hwnd, &mut name);
-            if len > 0 {
-                let class = String::from_utf16_lossy(&name[..len as usize]);
-                // Progman/WorkerW 是整屏桌面宿主，不是用户可见窗口
-                if class == "Progman" || class == "WorkerW" {
-                    return BOOL(1);
-                }
-                // 无标题工具窗（输入法、托盘辅助窗等）不作为吸附目标
-                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                if ex_style & WS_EX_TOOLWINDOW.0 != 0
-                    && class != "Shell_TrayWnd"
-                    && GetWindowTextLengthW(hwnd) == 0
-                {
-                    return BOOL(1);
-                }
+            let class = if len > 0 {
+                String::from_utf16_lossy(&name[..len as usize])
+            } else {
+                String::new()
+            };
+            // Progman/WorkerW 是整屏桌面宿主；DuiShadow/water_mask 是聊天软件的投影与透明遮罩
+            if matches!(
+                class.as_str(),
+                "Progman" | "WorkerW" | "DuiShadowWnd" | "water_mask_wnd"
+            ) {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TRANSPARENT.0 != 0 {
+                return BOOL(1);
             }
             let mut cloaked = 0u32;
             if DwmGetWindowAttribute(
@@ -235,7 +240,18 @@ fn enumerate_windows() -> Vec<WindowRect> {
             }
             let w = rect.right - rect.left;
             let h = rect.bottom - rect.top;
-            if w <= 0 || h <= 0 {
+            // 过小的窗口是系统辅助窗（缩略图句柄、输入法边框等）
+            if w < 8 || h < 8 {
+                return BOOL(1);
+            }
+            // 整屏且不激活的分层工具窗是叠加层（NVIDIA Overlay 等），不作为吸附目标
+            let overlay = ex & WS_EX_LAYERED.0 != 0
+                && ex & WS_EX_NOACTIVATE.0 != 0
+                && ex & WS_EX_TOOLWINDOW.0 != 0
+                && acc.monitors.iter().any(|m| {
+                    w >= m.width as i32 * 9 / 10 && h >= m.height as i32 * 9 / 10
+                });
+            if overlay {
                 return BOOL(1);
             }
             acc.rects.push(WindowRect {
@@ -250,6 +266,7 @@ fn enumerate_windows() -> Vec<WindowRect> {
 
     let mut acc = Acc {
         own_pid: std::process::id(),
+        monitors,
         rects: Vec::new(),
     };
     // EnumWindows 按 Z 序回调，结果天然保持顶层在前
