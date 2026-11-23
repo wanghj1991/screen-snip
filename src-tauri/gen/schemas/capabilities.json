@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"覆盖窗口与设置窗口的基础权限","local":true,"windows":["overlay-*","settings"],"permissions":["core:default","dialog:default"]}}

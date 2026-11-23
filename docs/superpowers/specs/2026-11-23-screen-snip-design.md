@@ -213,3 +213,19 @@ screen-snip/
 | xcap 对独占全屏游戏截屏黑屏 | 已知限制，文档注明；不在本期解决 |
 | 热键与微信冲突 | 注册失败检测 + 引导改键（§6） |
 | Tauri 物理/逻辑坐标换算错误 | §5 单一换算规则 + 双屏手工验收项 |
+## 11. 实现偏差记录（2026-11-23 开发完成后回写）
+开发与实测过程中与原设计的偏差，以及必须保留的工程约束：
+
+| # | 偏差/约束 | 原因 |
+|---|---|---|
+| 1 | 覆盖窗创建统一经 `run_on_main_thread` 投递 | Windows 下 WebView2 窗口只能在主线程创建；单实例回调、全局热键回调均运行在非主线程，直接建窗会导致窗口隐藏且前端不执行 |
+| 2 | 托盘程序需拦截 `RunEvent::ExitRequested` 并 `prevent_exit()` | Tauri 默认"所有窗口关闭即退出"，关闭覆盖窗会把整个应用连带退出，托盘无法常驻 |
+| 3 | 覆盖窗以 `visible(false)` 创建，前端首帧渲染完成后调用 `overlay_ready` 再 show | 避免"先白屏/先桌面再冻结画面"的闪烁；多屏下等全部就绪再按鼠标所在屏聚焦 |
+| 4 | 截屏会话必须在建窗循环**之前**写入 Rust 状态 | 首个窗口的 webview 可能在建窗循环结束前就调用 `get_capture`，否则报"截屏会话不存在" |
+| 5 | 错误提示改用系统 message dialog（tauri-plugin-dialog） | Tauri 2 无托盘气泡 API，且对话框不依赖窗口存在 |
+| 6 | 新增 `frontend_log` command | 前端无控制台可看，埋点统一写入 tracing 日志（`%APPDATA%\com.wanghuijun.screensnip\logs\`） |
+| 7 | `tauri` crate 必须显式启用 `protocol-asset` feature | 与 `tauri.conf.json` 的 `assetProtocol` 配置联动，缺省时构建脚本直接报错 |
+| 8 | Vite 8 的 `build.minify` 使用 `"oxc"` | Vite 8 不再内置 esbuild，`"esbuild"` 会在 renderChunk 阶段报 `Cannot find package 'esbuild'` |
+| 9 | 设置窗口 `hotkey-failed` 事件由 `set_config` 回滚后广播 | 改键失败时回滚为旧热键并让设置页显示错误横幅，避免静默失败 |
+
+验收注意：Windows 锁屏（LockApp 前台）状态下，覆盖窗虽然已显示但被锁屏挡住，桌面截图类验收必须在解锁会话中进行。

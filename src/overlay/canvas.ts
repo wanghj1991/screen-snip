@@ -1,0 +1,103 @@
+//! 主画布渲染器：底图 + 遮罩 + 窗口高亮 + 选区 + 标注 + 尺寸标签，状态变更时全量重绘。
+
+import { type Annotation, drawAnnotation } from "./annotations";
+import { type Pt, type Rect, handlePoints, HANDLE_IDS } from "./geometry";
+
+export const SELECT_COLOR = "#07c160";
+
+export interface RenderState {
+  base: HTMLCanvasElement;
+  scale: number;
+  bounds: Rect;
+  phase: "loading" | "selecting" | "selected";
+  selection: Rect | null;
+  hoverWindow: Rect | null;
+  annotations: Annotation[];
+  preview: Annotation | null;
+}
+
+export function render(ctx: CanvasRenderingContext2D, s: RenderState) {
+  const { base, scale, bounds } = s;
+  ctx.clearRect(0, 0, bounds.w, bounds.h);
+  ctx.drawImage(base, 0, 0);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  if (s.selection) {
+    const r = s.selection;
+    ctx.beginPath();
+    ctx.rect(0, 0, bounds.w, bounds.h);
+    ctx.rect(r.x, r.y, r.w, r.h);
+    ctx.fill("evenodd");
+  } else {
+    ctx.fillRect(0, 0, bounds.w, bounds.h);
+  }
+  ctx.restore();
+
+  if (s.phase === "selecting" && s.hoverWindow && !s.selection) {
+    const r = s.hoverWindow;
+    ctx.strokeStyle = SELECT_COLOR;
+    ctx.lineWidth = 2 * scale;
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+  }
+
+  const sourceCtx = base.getContext("2d");
+  for (const a of s.annotations) drawAnnotation(ctx, a, scale, sourceCtx);
+  if (s.preview) drawAnnotation(ctx, s.preview, scale, sourceCtx);
+
+  if (s.selection) {
+    drawSelection(ctx, s.selection, scale);
+    drawSizeLabel(ctx, s.selection, scale, bounds);
+  }
+}
+
+function drawSelection(ctx: CanvasRenderingContext2D, r: Rect, scale: number) {
+  ctx.strokeStyle = SELECT_COLOR;
+  ctx.lineWidth = 1.5 * scale;
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+  const pts = handlePoints(r);
+  const size = 6 * scale;
+  for (const id of HANDLE_IDS) {
+    const p = pts[id];
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(p.x - size / 2, p.y - size / 2, size, size);
+    ctx.strokeStyle = SELECT_COLOR;
+    ctx.lineWidth = 1 * scale;
+    ctx.strokeRect(p.x - size / 2, p.y - size / 2, size, size);
+  }
+}
+
+function drawSizeLabel(
+  ctx: CanvasRenderingContext2D,
+  r: Rect,
+  scale: number,
+  bounds: Rect,
+) {
+  const text = `${Math.round(r.w)} × ${Math.round(r.h)}`;
+  const fontPx = 12 * scale;
+  ctx.font = `${fontPx}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+  const metrics = ctx.measureText(text);
+  const padX = 6 * scale;
+  const boxW = metrics.width + padX * 2;
+  const boxH = fontPx + 8 * scale;
+  let x = r.x;
+  let y = r.y - boxH - 4 * scale;
+  if (y < 0) y = r.y + 4 * scale;
+  x = Math.min(Math.max(x, 0), bounds.w - boxW);
+  ctx.fillStyle = "rgba(0,0,0,0.65)";
+  ctx.beginPath();
+  ctx.roundRect(x, y, boxW, boxH, 3 * scale);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x + padX, y + boxH / 2);
+}
+
+/** 放大镜采样：读取物理像素颜色。 */
+export function pixelColor(base: HTMLCanvasElement, p: Pt): [number, number, number] {
+  const ctx = base.getContext("2d")!;
+  const x = Math.min(Math.max(Math.floor(p.x), 0), base.width - 1);
+  const y = Math.min(Math.max(Math.floor(p.y), 0), base.height - 1);
+  const d = ctx.getImageData(x, y, 1, 1).data;
+  return [d[0], d[1], d[2]];
+}
