@@ -13,7 +13,7 @@ use tauri_plugin_dialog::DialogExt;
 pub fn get_capture(app: AppHandle, monitor_id: u32) -> Result<MonitorCapture, String> {
     let state = app.state::<SessionState>();
     let guard = state.0.lock().unwrap();
-    let session = guard.as_ref().ok_or("截屏会话不存在")?;
+    let session = guard.session.as_ref().ok_or("截屏会话不存在")?;
     session
         .monitors
         .iter()
@@ -22,11 +22,25 @@ pub fn get_capture(app: AppHandle, monitor_id: u32) -> Result<MonitorCapture, St
         .ok_or_else(|| format!("显示器 {monitor_id} 不在会话中"))
 }
 
+/// 覆盖窗挂载时补偿查询：事件派发可能早于前端监听注册。
+#[tauri::command]
+pub fn pending_capture(app: AppHandle, monitor_id: u32) -> Option<MonitorCapture> {
+    let state = app.state::<SessionState>();
+    let guard = state.0.lock().unwrap();
+    guard
+        .session
+        .as_ref()?
+        .monitors
+        .iter()
+        .find(|m| m.id == monitor_id)
+        .cloned()
+}
+
 #[tauri::command]
 pub fn get_window_rects(app: AppHandle) -> Result<Vec<WindowRect>, String> {
     let state = app.state::<SessionState>();
     let guard = state.0.lock().unwrap();
-    let session = guard.as_ref().ok_or("截屏会话不存在")?;
+    let session = guard.session.as_ref().ok_or("截屏会话不存在")?;
     Ok(session.windows.clone())
 }
 

@@ -30,6 +30,7 @@ interface OverlayState {
   toast: string | null;
 
   init: (capture: MonitorCapture, windows: Rect[]) => void;
+  reset: () => void;
   setCursor: (p: Pt) => void;
   setHoverWindow: (r: Rect | null) => void;
   setSelection: (r: Rect | null) => void;
@@ -68,6 +69,20 @@ export const useOverlay = create<OverlayState>((set, get) => ({
   toast: null,
 
   init: (capture, windows) => set({ capture, windows, phase: "selecting" }),
+  reset: () =>
+    set({
+      phase: "loading",
+      capture: null,
+      windows: [],
+      selection: null,
+      hoverWindow: null,
+      cursor: { x: 0, y: 0 },
+      tool: null,
+      annotations: [],
+      preview: null,
+      textDraft: null,
+      toast: null,
+    }),
   setCursor: (p) => set({ cursor: p }),
   setHoverWindow: (r) => set({ hoverWindow: r }),
   setSelection: (r) => set({ selection: r }),

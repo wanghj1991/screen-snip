@@ -228,5 +228,7 @@ screen-snip/
 | 8 | Vite 8 的 `build.minify` 使用 `"oxc"` | Vite 8 不再内置 esbuild，`"esbuild"` 会在 renderChunk 阶段报 `Cannot find package 'esbuild'` |
 | 9 | 设置窗口 `hotkey-failed` 事件由 `set_config` 回滚后广播 | 改键失败时回滚为旧热键并让设置页显示错误横幅，避免静默失败 |
 | 10 | 截图 `<img>` 必须设置 `crossOrigin = "anonymous"` 再指向 `convertFileSrc` | asset 协议图跨域会污染画布，放大镜 `getImageData` 与导出 `toDataURL` 抛 SecurityError；异常发生在 React 渲染期，会卸载整棵树导致覆盖窗纯黑（整屏黑屏故障的根因）。`pixelColor` 另加兜底，读像素失败时降级为黑色采样 |
+| 11 | 覆盖窗改为启动后约 300ms **预建并常驻隐藏**，热键唤起只复用不新建；截屏在后台线程并行执行（`std::thread::scope` 各屏并行截屏+PNG 编码），完成后经 `run_on_main_thread` 回主线程派发 | 原"热键即建窗"模型下每次触发都要承担 WebView2 初始化（实测约 2s），双屏串行截屏+编码再叠加近 3s；常驻后热键路径只剩截屏与渲染。显示器插拔/分辨率变化时 `ensure_windows()` 按当前拓扑销毁多余窗、补齐缺失窗 |
+| 12 | 会话改为**事件驱动 + 全就绪统一显示**：`emit_to(overlay-N, "capture-start", N)` 通知各屏，前端 `listen` 按 payload 过滤自己的屏；新增 `pending_capture` 补偿"事件早于监听注册"的冷启动竞态；全部窗口 `overlay_ready` 后才统一 `show()`，Rust 侧另有 3s 超时强制显示兜底 | 原实现各窗渲染完各自 show，双屏先后相差 250~1900ms；统一显示保证多屏同帧出现。JS `listen` 是全局监听，不过滤会重复处理别屏事件。`shown` 标记避免超时兜底在正常显示后再误报 |
 
 验收注意：Windows 锁屏（LockApp 前台）状态下，覆盖窗虽然已显示但被锁屏挡住，桌面截图类验收必须在解锁会话中进行。

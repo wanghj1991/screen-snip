@@ -26,6 +26,9 @@ export interface AppConfig {
 export const getCapture = (monitorId: number) =>
   invoke<MonitorCapture>("get_capture", { monitorId });
 
+export const pendingCapture = (monitorId: number) =>
+  invoke<MonitorCapture | null>("pending_capture", { monitorId });
+
 export const getWindowRects = () => invoke<WindowRect[]>("get_window_rects");
 
 export const copyImage = (pngBase64: string) =>

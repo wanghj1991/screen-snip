@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   getCapture,
+  pendingCapture,
   getWindowRects,
   copyImage,
   saveImage,
@@ -92,53 +94,85 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     });
   }, []);
 
+  /** 清空本地渲染资源与交互状态，窗口保持常驻复用。 */
+  const resetLocal = useCallback(() => {
+    baseRef.current = null;
+    dragRef.current = null;
+    const c = canvasRef.current;
+    if (c) {
+      c.width = 0;
+      c.height = 0;
+    }
+    setLoadError(null);
+    useOverlay.getState().reset();
+  }, []);
+
+  const runningRef = useRef(false);
+
+  const runSession = useCallback(async () => {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    resetLocal();
+    try {
+      void frontendLog(`overlay ${monitorId} init start`);
+      const cap = await getCapture(monitorId);
+      const rects = await getWindowRects();
+      void frontendLog(`overlay ${monitorId} capture ok ${cap.width}x${cap.height}@${cap.scaleFactor}`);
+      const local = rects.map((r) => ({
+        ...r,
+        x: r.x - cap.x,
+        y: r.y - cap.y,
+      }));
+      const img = new Image();
+      // 必须走 CORS 请求，否则 asset 图会污染画布，getImageData/toDataURL 全部抛 SecurityError
+      img.crossOrigin = "anonymous";
+      img.src = convertFileSrc(cap.imagePath);
+      await img.decode();
+      void frontendLog(`overlay ${monitorId} image decoded`);
+      const base = document.createElement("canvas");
+      base.width = cap.width;
+      base.height = cap.height;
+      base.getContext("2d")!.drawImage(img, 0, 0);
+      baseRef.current = base;
+      const canvas = canvasRef.current!;
+      canvas.width = cap.width;
+      canvas.height = cap.height;
+      canvas.style.width = `${cap.width / cap.scaleFactor}px`;
+      canvas.style.height = `${cap.height / cap.scaleFactor}px`;
+      useOverlay.getState().init(cap, local);
+      renderFrame();
+      void frontendLog(`overlay ${monitorId} first frame rendered`);
+      await overlayReady(monitorId);
+    } catch (e) {
+      void frontendLog(`overlay ${monitorId} init ERROR: ${e}`);
+      setLoadError(String(e));
+      void overlayReady(monitorId);
+    } finally {
+      runningRef.current = false;
+    }
+  }, [monitorId, renderFrame, resetLocal]);
+
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        void frontendLog(`overlay ${monitorId} init start`);
-        const cap = await getCapture(monitorId);
-        const rects = await getWindowRects();
-        if (cancelled) return;
-        void frontendLog(`overlay ${monitorId} capture ok ${cap.width}x${cap.height}@${cap.scaleFactor}`);
-        const local = rects.map((r) => ({
-          ...r,
-          x: r.x - cap.x,
-          y: r.y - cap.y,
-        }));
-        const img = new Image();
-        // 必须走 CORS 请求，否则 asset 图会污染画布，getImageData/toDataURL 全部抛 SecurityError
-        img.crossOrigin = "anonymous";
-        img.src = convertFileSrc(cap.imagePath);
-        await img.decode();
-        if (cancelled) return;
-        void frontendLog(`overlay ${monitorId} image decoded`);
-        const base = document.createElement("canvas");
-        base.width = cap.width;
-        base.height = cap.height;
-        base.getContext("2d")!.drawImage(img, 0, 0);
-        baseRef.current = base;
-        const canvas = canvasRef.current!;
-        canvas.width = cap.width;
-        canvas.height = cap.height;
-        canvas.style.width = `${cap.width / cap.scaleFactor}px`;
-        canvas.style.height = `${cap.height / cap.scaleFactor}px`;
-        useOverlay.getState().init(cap, local);
-        renderFrame();
-        void frontendLog(`overlay ${monitorId} first frame rendered`);
-        await overlayReady(monitorId);
-      } catch (e) {
-        void frontendLog(`overlay ${monitorId} init ERROR: ${e}`);
-        if (!cancelled) {
-          setLoadError(String(e));
-          void overlayReady(monitorId);
-        }
-      }
-    })();
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen<number>("capture-start", (event) => {
+      // listen 是全局监听，每屏只处理自己的事件
+      if (event.payload !== monitorId) return;
+      void frontendLog(`overlay ${monitorId} capture-start 事件到达`);
+      void runSession();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    // 冷启动补位：事件可能早于监听注册，挂载后补查一次
+    void pendingCapture(monitorId).then((cap) => {
+      if (cap && !disposed) void runSession();
+    });
     return () => {
-      cancelled = true;
+      disposed = true;
+      unlisten?.();
     };
-  }, [monitorId, renderFrame]);
+  }, [monitorId, runSession]);
 
   useEffect(() => {
     renderFrame();
@@ -149,6 +183,12 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     const timer = setTimeout(() => useOverlay.getState().setToast(null), 3000);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  /** 结束本次会话：清空本地状态并隐藏常驻覆盖窗。 */
+  const finishSession = useCallback(async () => {
+    resetLocal();
+    await closeOverlays();
+  }, [resetLocal]);
 
   const exportBase64 = useCallback((): string | null => {
     const s = useOverlay.getState();
@@ -165,11 +205,11 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     if (!b64) return;
     try {
       await copyImage(b64);
-      await closeOverlays();
+      await finishSession();
     } catch (e) {
       s.setToast(`复制失败：${e}`);
     }
-  }, [exportBase64]);
+  }, [exportBase64, finishSession]);
 
   const save = useCallback(async () => {
     const s = useOverlay.getState();
@@ -185,11 +225,11 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       });
       if (!path) return;
       await saveImage(b64, path);
-      await closeOverlays();
+      await finishSession();
     } catch (e) {
       s.setToast(`保存失败：${e}`);
     }
-  }, [exportBase64]);
+  }, [exportBase64, finishSession]);
 
   const actionsRef = useRef({ confirm });
   actionsRef.current.confirm = confirm;
@@ -199,7 +239,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       const s = useOverlay.getState();
       if (e.key === "Escape") {
         if (s.textDraft) s.cancelText();
-        else void closeOverlays();
+        else void finishSession();
       } else if (e.key === "Enter" && !s.textDraft) {
         void actionsRef.current.confirm();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !s.textDraft) {
@@ -209,7 +249,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [finishSession]);
 
   const toPhysical = (e: React.PointerEvent | React.MouseEvent): Pt => {
     const canvas = canvasRef.current!;
@@ -353,7 +393,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     e.preventDefault();
     const s = useOverlay.getState();
     if (s.textDraft) s.cancelText();
-    else void closeOverlays();
+    else void finishSession();
   };
 
   let cursorStyle = "crosshair";
@@ -367,7 +407,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     return (
       <div className="load-error">
         <div>截图加载失败：{loadError}</div>
-        <button onClick={() => void closeOverlays()}>关闭 (Esc)</button>
+        <button onClick={() => void finishSession()}>关闭 (Esc)</button>
       </div>
     );
   }
@@ -395,7 +435,7 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
         />
       )}
       {phase === "selected" && (
-        <Toolbar onSave={() => void save()} onConfirm={() => void confirm()} onCancel={() => void closeOverlays()} />
+        <Toolbar onSave={() => void save()} onConfirm={() => void confirm()} onCancel={() => void finishSession()} />
       )}
       <TextInput />
       {toast && <div className="toast">{toast}</div>}

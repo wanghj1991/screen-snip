@@ -50,7 +50,9 @@ pub fn run() {
                 })
                 .build(),
         )
-        .manage(overlays::SessionState(Mutex::new(None)))
+        .manage(overlays::SessionState(Mutex::new(
+            overlays::OverlayState::default(),
+        )))
         .manage(config::ConfigState(Mutex::new(config::AppConfig::default())))
         .manage(tray::TrayState(Mutex::new(None)))
         .setup(|app| {
@@ -70,29 +72,28 @@ pub fn run() {
                 );
                 tray::open_settings(&handle);
             }
+            // 事件循环起来后再预热覆盖窗，避免拖慢启动
+            let preload_handle = handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let main_handle = preload_handle.clone();
+                let _ = preload_handle.run_on_main_thread(move || {
+                    overlays::preload(&main_handle);
+                });
+            });
             tracing::info!("Screen Snip 启动完成");
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 if window.label().starts_with("overlay-") {
-                    let app = window.app_handle();
-                    let label = window.label().to_string();
-                    let remaining = app
-                        .webview_windows()
-                        .keys()
-                        .any(|k| k.starts_with("overlay-") && *k != label);
-                    if !remaining {
-                        let state = app.state::<overlays::SessionState>();
-                        if let Some(session) = state.0.lock().unwrap().take() {
-                            capture::cleanup_session(&session);
-                        }
-                    }
+                    overlays::on_overlay_destroyed(window.app_handle());
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_capture,
+            commands::pending_capture,
             commands::get_window_rects,
             commands::copy_image,
             commands::save_image,
