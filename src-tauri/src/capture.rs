@@ -1,9 +1,11 @@
-//! 截屏与窗口枚举（xcap）。热键触发后在后台线程截屏，画面冻结后由常驻覆盖窗渲染。
-//! 截图 PNG 写入 %TEMP%\screen-snip\session-<ts>\，会话结束清理。
+//! 截屏与窗口枚举。热键触发后在后台线程截屏，画面冻结后由常驻覆盖窗渲染。
+//! DXGI 优先采集原始 RGBA，失败回退 xcap GDI；各屏并行编码 PNG 后常驻内存，
+//! 由 `snip://` 协议按会话 token 提供给前端，不落盘。
+//! 实测 WebView2 投递大 body 仅 ~70-150MB/s：24MB 原始 RGBA 要 160-400ms，
+//! PNG 压到 ~4MB 后传输 + 解码反而更快，编码成本值得。
 
 use serde::Serialize;
-use std::fs;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 显示器几何信息（不含截图），用于预热/校准覆盖窗。
@@ -18,8 +20,7 @@ pub struct MonitorInfo {
     pub scale_factor: f32,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct MonitorCapture {
     pub id: u32,
     pub x: i32,
@@ -27,7 +28,8 @@ pub struct MonitorCapture {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
-    pub image_path: String,
+    /// PNG 编码后的整屏图像（Fast/Sub，编码 ~20ms 换 4-8 倍传输缩减）
+    pub png: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -40,22 +42,10 @@ pub struct WindowRect {
 
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub dir: PathBuf,
+    /// 本次会话的图片访问 token，阻止旧会话/外部页面随意读取画面。
+    pub token: String,
     pub monitors: Vec<MonitorCapture>,
     pub windows: Vec<WindowRect>,
-}
-
-pub fn temp_root() -> PathBuf {
-    std::env::temp_dir().join("screen-snip")
-}
-
-/// 启动时清理历史残留临时目录。
-pub fn cleanup_stale() {
-    let _ = fs::remove_dir_all(temp_root());
-}
-
-pub fn cleanup_session(session: &Session) {
-    let _ = fs::remove_dir_all(&session.dir);
 }
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
@@ -72,7 +62,9 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 
 fn monitor_info(monitor: &xcap::Monitor) -> Result<MonitorInfo, String> {
     Ok(MonitorInfo {
-        id: monitor.id().map_err(|e| format!("读取显示器 id 失败: {e}"))?,
+        id: monitor
+            .id()
+            .map_err(|e| format!("读取显示器 id 失败: {e}"))?,
         x: monitor.x().map_err(|e| e.to_string())?,
         y: monitor.y().map_err(|e| e.to_string())?,
         width: monitor.width().map_err(|e| e.to_string())?,
@@ -94,63 +86,79 @@ pub fn capture_all() -> Result<Session, String> {
     }
     drop(monitors);
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dir = temp_root().join(format!("session-{ts}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    // 时间戳 + 进程内随机熵：像素服务暴露在回环端口上，纯时间戳 token 可被猜测
+    let entropy = {
+        use std::hash::{BuildHasher, Hasher};
+        std::hash::RandomState::new().build_hasher().finish()
+    };
+    let token = format!(
+        "{:016x}{:016x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        entropy
+    );
 
     let results: Vec<Result<MonitorCapture, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = infos
             .iter()
-            .map(|info| {
-                let dir = &dir;
-                scope.spawn(move || capture_one(*info, dir))
-            })
+            .map(|info| scope.spawn(move || capture_one(*info)))
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("截屏线程异常退出".to_string())))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("截屏线程异常退出".to_string()))
+            })
             .collect()
     });
     let mut captures = Vec::with_capacity(results.len());
     for r in results {
         captures.push(r?);
     }
+    crate::dxgi::retain_outputs(
+        &infos
+            .iter()
+            .map(|i| (i.x, i.y, i.width, i.height))
+            .collect::<Vec<_>>(),
+    );
 
     let started = Instant::now();
     let windows = enumerate_windows(&captures);
     tracing::info!("窗口枚举 {}ms", started.elapsed().as_millis());
     Ok(Session {
-        dir,
+        token,
         monitors: captures,
         windows,
     })
 }
 
-fn capture_one(info: MonitorInfo, dir: &std::path::Path) -> Result<MonitorCapture, String> {
-    let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.id().ok() == Some(info.id))
-        .ok_or_else(|| format!("显示器 {} 已不可用", info.id))?;
+fn capture_one(info: MonitorInfo) -> Result<MonitorCapture, String> {
     let started = Instant::now();
-    let image = monitor
-        .capture_image()
-        .map_err(|e| format!("显示器 {} 截屏失败: {e}", info.id))?;
-    let capture_ms = started.elapsed().as_millis();
-    let path = dir.join(format!("monitor-{}.png", info.id));
-    let save_started = Instant::now();
-    image
-        .save(&path)
-        .map_err(|e| format!("保存截图失败: {e}"))?;
-    tracing::info!(
-        "显示器 {} 截屏 {}ms 编码保存 {}ms",
-        info.id,
-        capture_ms,
-        save_started.elapsed().as_millis()
-    );
+    let png: Arc<[u8]> = match crate::dxgi::capture_png(info.x, info.y, info.width, info.height) {
+        Ok(png) => {
+            tracing::info!(
+                "显示器 {} DXGI 采集 {}ms（{}x{}）",
+                info.id,
+                started.elapsed().as_millis(),
+                info.width,
+                info.height
+            );
+            png
+        }
+        Err(e) => {
+            tracing::warn!("显示器 {} DXGI 不可用（{e}），回退 GDI", info.id);
+            let gdi_started = Instant::now();
+            let rgba = capture_gdi(&info)?;
+            tracing::info!(
+                "显示器 {} GDI 采集 {}ms",
+                info.id,
+                gdi_started.elapsed().as_millis()
+            );
+            Arc::from(encode_png_fast(&rgba, info.width, info.height)?)
+        }
+    };
     Ok(MonitorCapture {
         id: info.id,
         x: info.x,
@@ -158,8 +166,35 @@ fn capture_one(info: MonitorInfo, dir: &std::path::Path) -> Result<MonitorCaptur
         width: info.width,
         height: info.height,
         scale_factor: info.scale_factor,
-        image_path: path.to_string_lossy().to_string(),
+        png,
     })
+}
+
+/// 快速 PNG 编码：Fast 压缩 + Sub 滤波，画质无损，编码耗时约为默认配置的 1/3。
+pub(crate) fn encode_png_fast(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut buf,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    )
+    .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+    .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    Ok(buf)
+}
+
+/// GDI 兜底采集（xcap BitBlt）：锁屏、模式切换、HDR/旋转屏等 DXGI 不可用场景。
+fn capture_gdi(info: &MonitorInfo) -> Result<Vec<u8>, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
+    let monitor = monitors
+        .iter()
+        .find(|m| m.id().ok() == Some(info.id))
+        .ok_or_else(|| format!("显示器 {} 已不可用", info.id))?;
+    let image = monitor
+        .capture_image()
+        .map_err(|e| format!("显示器 {} 截屏失败: {e}", info.id))?;
+    Ok(image.into_raw())
 }
 
 /// 枚举可见窗口矩形，按 Z 序从顶层到最底层排列（前端取首个命中即最顶层窗口）。
@@ -248,9 +283,10 @@ fn enumerate_windows(monitors: &[MonitorCapture]) -> Vec<WindowRect> {
             let overlay = ex & WS_EX_LAYERED.0 != 0
                 && ex & WS_EX_NOACTIVATE.0 != 0
                 && ex & WS_EX_TOOLWINDOW.0 != 0
-                && acc.monitors.iter().any(|m| {
-                    w >= m.width as i32 * 9 / 10 && h >= m.height as i32 * 9 / 10
-                });
+                && acc
+                    .monitors
+                    .iter()
+                    .any(|m| w >= m.width as i32 * 9 / 10 && h >= m.height as i32 * 9 / 10);
             if overlay {
                 return BOOL(1);
             }
@@ -275,4 +311,20 @@ fn enumerate_windows(monitors: &[MonitorCapture]) -> Vec<WindowRect> {
         return Vec::new();
     }
     acc.rects
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gdi_fallback_reports_missing_monitor() {
+        let info = super::MonitorInfo {
+            id: u32::MAX,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            scale_factor: 1.0,
+        };
+        assert!(super::capture_gdi(&info).is_err());
+    }
 }

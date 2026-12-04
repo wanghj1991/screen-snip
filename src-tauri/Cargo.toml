@@ -13,19 +13,25 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 xcap = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Gdi",
 ] }
 arboard = "3"
-image = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -35,8 +41,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
 [profile.release]
-codegen-units = 1
-lto = true
+# rustc 1.99.1 (LLVM 23.1.1) 对本代码 fat LTO + codegen-units=1 确定性崩溃
+# （STATUS_ACCESS_VIOLATION / STATUS_HEAP_CORRUPTION），thin + 16 为已验证上限
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

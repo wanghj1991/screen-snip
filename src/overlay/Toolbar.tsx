@@ -13,6 +13,7 @@ interface Props {
   onSave: () => void;
   onConfirm: () => void;
   onCancel: () => void;
+  onPin: () => void;
 }
 
 const STROKE = {
@@ -23,7 +24,7 @@ const STROKE = {
   strokeLinejoin: "round" as const,
 };
 
-function Icon({ tool }: { tool: Tool | "undo" | "save" | "cancel" | "confirm" }) {
+function Icon({ tool }: { tool: Tool | "undo" | "save" | "pin" | "cancel" | "confirm" }) {
   switch (tool) {
     case "rect":
       return <svg viewBox="0 0 24 24" width="18" height="18"><rect x="4" y="6" width="16" height="12" {...STROKE} /></svg>;
@@ -48,6 +49,8 @@ function Icon({ tool }: { tool: Tool | "undo" | "save" | "cancel" | "confirm" })
       return <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5 L3 10 L8 15 M3 10 h11 a6 6 0 0 1 0 12 h-4" {...STROKE} /></svg>;
     case "save":
       return <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 4 v10 M8 10 l4 4 4-4 M5 19 h14" {...STROKE} /></svg>;
+    case "pin":
+      return <svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 4 h6 l-1 6 3 3 v2 H7 v-2 l3-3 Z M12 15 v5" {...STROKE} /></svg>;
     case "cancel":
       return <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6 l12 12 M18 6 L6 18" {...STROKE} /></svg>;
     case "confirm":
@@ -66,7 +69,7 @@ const DRAW_TOOLS: { tool: Tool; label: string }[] = [
 
 const FONT_LABELS = ["小", "中", "大"];
 
-export default function Toolbar({ onSave, onConfirm, onCancel }: Props) {
+export default function Toolbar({ onSave, onConfirm, onCancel, onPin }: Props) {
   const selection = useOverlay((s) => s.selection);
   const capture = useOverlay((s) => s.capture);
   const tool = useOverlay((s) => s.tool);
@@ -170,6 +173,9 @@ export default function Toolbar({ onSave, onConfirm, onCancel }: Props) {
           <Icon tool="undo" />
         </button>
         <span className="tool-sep" />
+        <button className="tool-btn" title="贴图（钉在屏幕上）" onClick={onPin}>
+          <Icon tool="pin" />
+        </button>
         <button className="tool-btn" title="保存" onClick={onSave}>
           <Icon tool="save" />
         </button>

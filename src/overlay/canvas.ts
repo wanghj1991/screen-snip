@@ -1,4 +1,5 @@
-//! 主画布渲染器：底图 + 遮罩 + 窗口高亮 + 选区 + 标注 + 尺寸标签，状态变更时全量重绘。
+//! 动态层渲染器：遮罩 + 窗口高亮 + 选区 + 标注 + 尺寸标签。
+//! 底图由独立 canvas 只画一次，这里每帧只清空并重画动态内容。
 
 import { type Annotation, drawAnnotation } from "./annotations";
 import { type Pt, type Rect, handlePoints, HANDLE_IDS } from "./geometry";
@@ -16,23 +17,44 @@ export interface RenderState {
   preview: Annotation | null;
 }
 
-export function render(ctx: CanvasRenderingContext2D, s: RenderState) {
-  const { base, scale, bounds } = s;
-  ctx.clearRect(0, 0, bounds.w, bounds.h);
-  ctx.drawImage(base, 0, 0);
+/**
+ * 遮罩区域拆成选区外最多四个矩形。
+ * 相比整屏 evenodd 路径填充，fillRect 走更直接的合成路径，每帧成本更低。
+ */
+export function maskQuads(bounds: Rect, sel: Rect | null): Rect[] {
+  if (!sel) return [bounds];
+  const left = Math.max(bounds.x, Math.min(sel.x, bounds.x + bounds.w));
+  const top = Math.max(bounds.y, Math.min(sel.y, bounds.y + bounds.h));
+  const right = Math.max(bounds.x, Math.min(sel.x + sel.w, bounds.x + bounds.w));
+  const bottom = Math.max(bounds.y, Math.min(sel.y + sel.h, bounds.y + bounds.h));
+  if (right <= left || bottom <= top) return [bounds];
 
-  ctx.save();
-  ctx.fillStyle = "rgba(0,0,0,0.5)";
-  if (s.selection) {
-    const r = s.selection;
-    ctx.beginPath();
-    ctx.rect(0, 0, bounds.w, bounds.h);
-    ctx.rect(r.x, r.y, r.w, r.h);
-    ctx.fill("evenodd");
-  } else {
-    ctx.fillRect(0, 0, bounds.w, bounds.h);
+  const boundsRight = bounds.x + bounds.w;
+  const boundsBottom = bounds.y + bounds.h;
+  const quads: Rect[] = [];
+  if (top > bounds.y) {
+    quads.push({ x: bounds.x, y: bounds.y, w: bounds.w, h: top - bounds.y });
   }
-  ctx.restore();
+  if (bottom < boundsBottom) {
+    quads.push({ x: bounds.x, y: bottom, w: bounds.w, h: boundsBottom - bottom });
+  }
+  if (left > bounds.x) {
+    quads.push({ x: bounds.x, y: top, w: left - bounds.x, h: bottom - top });
+  }
+  if (right < boundsRight) {
+    quads.push({ x: right, y: top, w: boundsRight - right, h: bottom - top });
+  }
+  return quads;
+}
+
+export function renderOverlay(ctx: CanvasRenderingContext2D, s: RenderState) {
+  const { base, scale, bounds } = s;
+  ctx.clearRect(bounds.x, bounds.y, bounds.w, bounds.h);
+
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  for (const q of maskQuads(bounds, s.selection)) {
+    ctx.fillRect(q.x, q.y, q.w, q.h);
+  }
 
   if (s.phase === "selecting" && s.hoverWindow && !s.selection) {
     const r = s.hoverWindow;

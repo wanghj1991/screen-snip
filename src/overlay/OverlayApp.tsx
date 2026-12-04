@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
-  getCapture,
+  type CaptureStart,
   pendingCapture,
-  getWindowRects,
-  copyImage,
+  overlayMounted,
+  copyRgba,
   saveImage,
   closeOverlays,
   overlayReady,
   getConfig,
   frontendLog,
+  pinSelection,
 } from "../ipc";
 import { useOverlay } from "./store";
-import { render } from "./canvas";
+import { renderOverlay } from "./canvas";
 import {
   type HandleId,
   type Pt,
@@ -59,8 +59,9 @@ function timestampName(): string {
 
 export default function OverlayApp({ monitorId }: { monitorId: number }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const baseRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -78,12 +79,12 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     ? { x: 0, y: 0, w: capture.width, h: capture.height }
     : null;
 
-  const renderFrame = useCallback(() => {
+  const drawFrame = useCallback(() => {
     const canvas = canvasRef.current;
-    const base = baseRef.current;
+    const base = baseCanvasRef.current;
     const s = useOverlay.getState();
     if (!canvas || !base || !s.capture) return;
-    render(canvas.getContext("2d")!, {
+    renderOverlay(canvas.getContext("2d")!, {
       base,
       scale: s.capture.scaleFactor,
       bounds: { x: 0, y: 0, w: s.capture.width, h: s.capture.height },
@@ -95,14 +96,27 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     });
   }, []);
 
+  /** pointermove 等高频状态变更合并到下一帧，最多重绘一次。 */
+  const renderFrame = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      drawFrame();
+    });
+  }, [drawFrame]);
+
   /** 清空本地渲染资源与交互状态，窗口保持常驻复用。 */
   const resetLocal = useCallback(() => {
-    baseRef.current = null;
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     dragRef.current = null;
-    const c = canvasRef.current;
-    if (c) {
-      c.width = 0;
-      c.height = 0;
+    for (const c of [canvasRef.current, baseCanvasRef.current]) {
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
     }
     setLoadError(null);
     useOverlay.getState().reset();
@@ -110,14 +124,14 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
 
   const runningRef = useRef(false);
 
-  const runSession = useCallback(async () => {
+  const runSession = useCallback(async (start: CaptureStart) => {
     if (runningRef.current) return;
     runningRef.current = true;
     resetLocal();
     try {
       void frontendLog(`overlay ${monitorId} init start`);
-      const cap = await getCapture(monitorId);
-      const rects = await getWindowRects();
+      const cap = start.capture;
+      const rects = start.windows;
       void frontendLog(`overlay ${monitorId} capture ok ${cap.width}x${cap.height}@${cap.scaleFactor}`);
       const local = rects.map((r) => ({
         ...r,
@@ -129,24 +143,29 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       const monitorWindows = local
         .map((r) => intersectRect(r, boundsRect))
         .filter((r): r is Rect => r !== null);
-      const img = new Image();
-      // 必须走 CORS 请求，否则 asset 图会污染画布，getImageData/toDataURL 全部抛 SecurityError
-      img.crossOrigin = "anonymous";
-      img.src = convertFileSrc(cap.imagePath);
-      await img.decode();
-      void frontendLog(`overlay ${monitorId} image decoded`);
-      const base = document.createElement("canvas");
-      base.width = cap.width;
-      base.height = cap.height;
-      base.getContext("2d")!.drawImage(img, 0, 0);
-      baseRef.current = base;
+      // PNG 直取：WebView2 投递大 body 仅 ~70-150MB/s，压缩载荷比原始 RGBA 快数倍；
+      // fetch 走 CORS，画布不被污染，复制时 getImageData 可用
+      const resp = await fetch(cap.imageUrl);
+      if (!resp.ok) throw new Error(`截图加载失败: HTTP ${resp.status}`);
+      const bitmap = await createImageBitmap(await resp.blob());
+      if (bitmap.width !== cap.width || bitmap.height !== cap.height) {
+        throw new Error(`图像尺寸不符: ${bitmap.width}x${bitmap.height}`);
+      }
+      void frontendLog(`overlay ${monitorId} image fetched`);
+      const base = baseCanvasRef.current!;
       const canvas = canvasRef.current!;
-      canvas.width = cap.width;
-      canvas.height = cap.height;
-      canvas.style.width = `${cap.width / cap.scaleFactor}px`;
-      canvas.style.height = `${cap.height / cap.scaleFactor}px`;
+      for (const c of [base, canvas]) {
+        c.width = cap.width;
+        c.height = cap.height;
+        c.style.width = `${cap.width / cap.scaleFactor}px`;
+        c.style.height = `${cap.height / cap.scaleFactor}px`;
+      }
+      // 底图只画一次，后续动态层重绘不再触碰这张 canvas
+      base.getContext("2d")!.drawImage(bitmap, 0, 0);
+      bitmap.close();
       useOverlay.getState().init(cap, monitorWindows);
-      renderFrame();
+      // 首帧同步绘制，避免 rAF 延迟让 overlayReady 先显示空白遮罩
+      drawFrame();
       void frontendLog(`overlay ${monitorId} first frame rendered`);
       await overlayReady(monitorId);
     } catch (e) {
@@ -156,23 +175,37 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     } finally {
       runningRef.current = false;
     }
-  }, [monitorId, renderFrame, resetLocal]);
+  }, [monitorId, drawFrame, resetLocal]);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
-    void listen<number>("capture-start", (event) => {
+    void listen<CaptureStart>("capture-start", (event) => {
       // listen 是全局监听，每屏只处理自己的事件
-      if (event.payload !== monitorId) return;
+      if (event.payload.capture.id !== monitorId) return;
       void frontendLog(`overlay ${monitorId} capture-start 事件到达`);
-      void runSession();
+      void runSession(event.payload);
     }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+      // 预热 2d 上下文与 GPU 上传路径：首帧 drawImage 的冷启动开销移出热键路径
+      for (const c of [baseCanvasRef.current, canvasRef.current]) {
+        if (!c) continue;
+        c.width = Math.round(window.innerWidth * window.devicePixelRatio);
+        c.height = Math.round(window.innerHeight * window.devicePixelRatio);
+        c.getContext("2d")?.fillRect(0, 0, 1, 1);
+      }
+      // 监听就绪后再上报挂载：Rust 据此等待，避免冷启动派发早于监听注册
+      void overlayMounted(monitorId).catch((e) =>
+        void frontendLog(`overlay ${monitorId} mounted 上报失败: ${e}`),
+      );
     });
     // 冷启动补位：事件可能早于监听注册，挂载后补查一次
-    void pendingCapture(monitorId).then((cap) => {
-      if (cap && !disposed) void runSession();
+    void pendingCapture(monitorId).then((start) => {
+      if (start && !disposed) void runSession(start);
     });
     return () => {
       disposed = true;
@@ -196,26 +229,39 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
     await closeOverlays();
   }, [resetLocal]);
 
-  const exportBase64 = useCallback((): string | null => {
+  const exportCanvas = useCallback((): HTMLCanvasElement | null => {
     const s = useOverlay.getState();
-    const base = baseRef.current;
+    const base = baseCanvasRef.current;
     if (!s.selection || !base || !s.capture) return null;
-    const out = composeExport(base, s.selection, s.annotations, s.capture.scaleFactor);
-    return out.toDataURL("image/png").split(",")[1];
+    return composeExport(base, s.selection, s.annotations, s.capture.scaleFactor);
   }, []);
+
+  const exportBase64 = useCallback((): string | null => {
+    const out = exportCanvas();
+    return out ? out.toDataURL("image/png").split(",")[1] : null;
+  }, [exportCanvas]);
 
   const confirm = useCallback(async () => {
     const s = useOverlay.getState();
     if (s.phase !== "selected") return;
-    const b64 = exportBase64();
-    if (!b64) return;
+    const out = exportCanvas();
+    if (!out) return;
+    const started = performance.now();
     try {
-      await copyImage(b64);
+      const { data } = out.getContext("2d")!.getImageData(0, 0, out.width, out.height);
+      await copyRgba(
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+        out.width,
+        out.height,
+      );
+      void frontendLog(
+        `overlay ${monitorId} copy ok ${out.width}x${out.height} ${Math.round(performance.now() - started)}ms`,
+      );
       await finishSession();
     } catch (e) {
       s.setToast(`复制失败：${e}`);
     }
-  }, [exportBase64, finishSession]);
+  }, [exportCanvas, finishSession, monitorId]);
 
   const save = useCallback(async () => {
     const s = useOverlay.getState();
@@ -236,6 +282,28 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       s.setToast(`保存失败：${e}`);
     }
   }, [exportBase64, finishSession]);
+
+  /** 贴图：钉住原始选区（不含标注），成功后结束截屏会话。 */
+  const pin = useCallback(async () => {
+    const s = useOverlay.getState();
+    if (s.phase !== "selected" || !s.selection) return;
+    const r = s.selection;
+    void frontendLog(`overlay ${monitorId} pin click sel=${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.w)},${Math.round(r.h)}`);
+    try {
+      const id = await pinSelection(
+        monitorId,
+        Math.round(r.x),
+        Math.round(r.y),
+        Math.round(r.w),
+        Math.round(r.h),
+      );
+      void frontendLog(`overlay ${monitorId} pin ok id=${id}`);
+      await finishSession();
+    } catch (e) {
+      void frontendLog(`overlay ${monitorId} pin ERROR: ${e}`);
+      s.setToast(`贴图失败：${e}`);
+    }
+  }, [monitorId, finishSession]);
 
   const actionsRef = useRef({ confirm });
   actionsRef.current.confirm = confirm;
@@ -430,18 +498,19 @@ export default function OverlayApp({ monitorId }: { monitorId: number }) {
       onContextMenu={onContextMenu}
       onDragStart={(e) => e.preventDefault()}
     >
-      <canvas ref={canvasRef} className="overlay-canvas" />
+      <canvas ref={baseCanvasRef} className="overlay-canvas overlay-base" />
+      <canvas ref={canvasRef} className="overlay-canvas overlay-dynamic" />
       {phase === "loading" && <div className="loading-tip">正在加载截图…</div>}
-      {phase === "selecting" && capture && baseRef.current && bounds && (
+      {phase === "selecting" && capture && baseCanvasRef.current && bounds && (
         <Magnifier
-          base={baseRef.current}
+          base={baseCanvasRef.current}
           cursor={cursor}
           scale={capture.scaleFactor}
           bounds={bounds}
         />
       )}
       {phase === "selected" && (
-        <Toolbar onSave={() => void save()} onConfirm={() => void confirm()} onCancel={() => void finishSession()} />
+        <Toolbar onSave={() => void save()} onConfirm={() => void confirm()} onCancel={() => void finishSession()} onPin={() => void pin()} />
       )}
       <TextInput />
       {toast && <div className="toast">{toast}</div>}

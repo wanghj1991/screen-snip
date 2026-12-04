@@ -12,11 +12,7 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": null,
-      "assetProtocol": {
-        "enable": true,
-        "scope": ["$TEMP/screen-snip/**"]
-      }
+      "csp": null
     }
   },
   "bundle": {

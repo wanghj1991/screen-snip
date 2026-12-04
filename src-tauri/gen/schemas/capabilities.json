@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"覆盖窗口与设置窗口的基础权限","local":true,"windows":["overlay-*","settings"],"permissions":["core:default","dialog:default"]}}
+{"default":{"identifier":"default","description":"覆盖窗口、设置窗口与贴图窗口的基础权限","local":true,"windows":["overlay-*","settings","pin-*"],"permissions":["core:default","dialog:default","core:window:allow-start-dragging","core:window:allow-set-size","core:window:allow-set-position","core:window:allow-outer-position","core:window:allow-show","core:window:allow-close"]}}

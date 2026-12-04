@@ -9,7 +9,7 @@ const capture: MonitorCapture = {
   width: 1920,
   height: 1080,
   scaleFactor: 1.5,
-  imagePath: "C:\\temp\\monitor-0.png",
+  imageUrl: "http://snip.localhost/0123456789abcdef/0",
 };
 
 beforeEach(() => {

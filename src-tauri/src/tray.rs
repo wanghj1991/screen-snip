@@ -25,10 +25,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&capture, &settings, &autostart, &quit])?;
 
-    let icon = app
-        .default_window_icon()
-        .expect("缺少应用图标")
-        .clone();
+    let icon = app.default_window_icon().expect("缺少应用图标").clone();
     TrayIconBuilder::new()
         .icon(icon)
         .tooltip("Screen Snip 截屏")
@@ -89,6 +86,7 @@ pub fn open_settings(app: &AppHandle) {
     .inner_size(480.0, 460.0)
     .resizable(false)
     .maximizable(false)
+    .additional_browser_args(crate::overlays::WEBVIEW_BROWSER_ARGS)
     .center()
     .build();
     if let Err(e) = result {

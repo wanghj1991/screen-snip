@@ -67,8 +67,7 @@ pub fn resolved_save_dir(app: &AppHandle, config: &AppConfig) -> String {
 
 /// 注册热键；被其他进程占用或格式非法时返回 Err。
 pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let shortcut =
-        Shortcut::from_str(hotkey).map_err(|_| format!("热键格式非法: {hotkey}"))?;
+    let shortcut = Shortcut::from_str(hotkey).map_err(|_| format!("热键格式非法: {hotkey}"))?;
     let gs = app.global_shortcut();
     gs.register(shortcut)
         .map_err(|e| format!("热键注册失败（可能被其他程序占用）: {e}"))?;
